@@ -39,6 +39,10 @@ const releasePolicy = JSON.parse(await readFile(
 if (releaseTag !== `app-v${packageJson.version}`) {
   throw new Error("Release tag does not match package.json version");
 }
+const repository = process.env.GITHUB_REPOSITORY?.trim();
+if (!repository || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository)) {
+  throw new Error("GITHUB_REPOSITORY must identify the release repository");
+}
 
 function run(command, args, options = {}) {
   const result = spawnSync(command, args, { encoding: "utf8", ...options });
@@ -127,14 +131,14 @@ const artifactPath = path.join(releaseDirectory, artifactName);
 const signaturePath = `${artifactPath}.sig`;
 const signature = await readFile(signaturePath, "utf8");
 await verifyUpdaterSignature({
-  publicKey: tauriConfig.plugins.updater.pubkey,
+  publicKey: releasePolicy.updaterPublicKey,
   artifactPath,
   signature,
 });
 
 const latest = JSON.parse(await readFile(path.join(releaseDirectory, "latest.json"), "utf8"));
 if (latest.version !== packageJson.version) throw new Error("latest.json version is incorrect");
-const expectedUrl = `https://github.com/chuspeeism/dashi-taskboard/releases/download/${releaseTag}/${artifactName}`;
+const expectedUrl = `https://github.com/${repository}/releases/download/${releaseTag}/${artifactName}`;
 const expectedPlatforms = [
   "darwin-aarch64",
   "darwin-x86_64",

@@ -30,13 +30,13 @@ App 不修改官方客户端的 `app.asar`。App 自带 Node.js、服务、Web �
 
 ### 下载和安装
 
-1. 打开 [GitHub Releases](https://github.com/chuspeeism/dashi-taskboard/releases)。
+1. 打开 [GitHub Releases](https://github.com/cuizhu12138/H-taskboard/releases)。
 2. 下载当前已发布版本的 `.dmg`。不要使用仍为 Draft 的 Release。
 3. 打开 DMG，把 `Codex Taskboard.app` 拖到“应用程序”。
 4. 从“应用程序”打开 App。启动器在后台运行，不显示主窗口或 Dock 图标。
 5. 转到新打开的官方 Codex/ChatGPT 窗口，从侧栏进入任务面板。
 
-仓库中的 `0.1.0` 手写 App 没有 Tauri Updater。首次安装 Tauri 正式版 `0.2.0` 时，必须手动下载 DMG 并替换旧 App。真实自动升级路径必须用 `0.2.0 → 0.2.1` 验证，不能用 `0.1.0 → 0.2.0` 代替。
+此 Fork 所有版本都通过 DMG 手动升级；覆盖 App 前保留 Application Support 数据目录即可。
 
 ### 数据、配置和日志
 
@@ -52,17 +52,11 @@ App 不修改官方客户端的 `app.asar`。App 自带 Node.js、服务、Web �
 
 回滚只替换 `/Applications/Codex Taskboard.app`。不要删除或覆盖 `~/Library/Application Support/Codex Taskboard`。如果回滚版本包含数据库格式变化，先保留该目录的副本，再验证旧版本能读取它。
 
-### 自动更新
+### 在线更新
 
-App 每次启动时只检查一次 GitHub Releases。没有更新时保持静默；发现新版本时显示原生确认弹窗。用户选择“立即更新”后，App 会下载更新包并验证 Updater 签名；验证通过后才停止任务面板服务、替换 App 并自动重启。更新失败时显示中文错误弹窗，并说明任务面板服务是否已恢复。用户选择“稍后”后，本次运行不再检查。发布版从以下地址读取 Tauri 的静态更新清单：
+此 Fork 禁用运行时在线更新。App 启动时不会请求 GitHub Releases，托盘菜单也不提供“检查更新”。升级时只下载已经审核的新 DMG，手动覆盖 `/Applications/Codex Taskboard.app`；Application Support 中的任务和附件不会随 App 覆盖而删除。
 
-```text
-https://github.com/chuspeeism/dashi-taskboard/releases/latest/download/latest.json
-```
-
-Tauri Updater 先用 App 内置公钥验证 `.app.tar.gz` 的签名，再安装更新。Updater 私钥只存在于 GitHub Actions Secret 中。Developer ID 签名和 Apple 公证用于让 Gatekeeper 验证 App 与 DMG；它们不能替代 Updater 签名。
-
-Draft Release 不会成为 GitHub 的 latest Release。审核人批准受保护的 promotion job 后，工作流会重新下载并验证 Draft 资产，再发布和锁定 Release。只有 promotion 成功后，已安装 App 才会看到该版本。
+发布流程仍可生成带签名的归档和 `latest.json`，用于 Release 资产完整性校验；已安装 App 不会读取或安装这些文件。
 
 ## 本地开发
 
@@ -165,7 +159,7 @@ npm start
 - `codesign --verify --deep --strict`、`spctl --assess` 和 `xcrun stapler validate` 均通过。
 - 启动器没有主窗口或 Dock 图标，能启动本地服务、打开官方客户端并注入任务面板。
 - 新建或修改任务后，重启 App，数据和附件仍存在。
-- 启动时能读取 `latest.json`；没有更新时静默，有更新时只显示一次确认弹窗。首个真实升级验证使用 `0.2.0 → 0.2.1`。
+- 启动后不会请求 `latest.json`，托盘菜单中没有在线更新入口。
 
 如果 Draft 检查失败，不要批准 promotion，也不要手动发布。修复代码并走新 PR，再用新的补丁版本标签创建 Draft。已发布版本回滚时，只替换 App；保留 Application Support 数据，并发布更高版本号的修复版本。
 
@@ -187,7 +181,7 @@ npm run taskctl -- issue create \
   --labels product,mvp
 ```
 
-如需在 shell 中直接使用 `taskctl`，可运行 `npm link`。`CODEX_TASKBOARD_URL` 可让 CLI 连接另一台本地或局域网服务。云端部署通过本地 companion 和 `taskctl cloud login` 配置。
+如需在 shell 中直接使用 `taskctl`，可运行 `npm link`。`CODEX_TASKBOARD_URL` 可让 CLI 连接指定的任务面板服务。云端部署通过本地 companion 和 `taskctl cloud login` 配置。
 
 ## 安装 Codex Skill
 
@@ -243,14 +237,12 @@ Codex 26.715.52143 的 renderer CSP 会阻止任意 HTTP iframe。启动器使�
 
 | 变量 | 默认值 | 用途 |
 | --- | --- | --- |
-| `CODEX_TASKBOARD_HOST` | `0.0.0.0` | HTTP 监听地址；设为 `127.0.0.1` 可关闭局域网访问 |
+| `CODEX_TASKBOARD_HOST` | `127.0.0.1` | 固定回环监听地址；其他值会被拒绝 |
 | `CODEX_TASKBOARD_PORT` | `47823` | 本地 HTTP 端口 |
 | `CODEX_TASKBOARD_DATA_DIR` | `.data` | SQLite 和附件目录 |
 | `CODEX_TASKBOARD_URL` | `http://127.0.0.1:47823` | CLI API 地址 |
 
-`npm start` 会输出本机和局域网地址。同一受信任网络中的用户可打开局域网地址。任务、评论和附件变化通过 server-sent events 推送；断线重连后会执行完整刷新。
-
-局域网模式没有账号认证。可访问该地址的人都能读写任务面板。不要把该模式直接暴露到公网。
+`npm start` 只监听 `127.0.0.1`。任务、评论和附件变化通过 server-sent events 推送；断线重连后会执行完整刷新。需要跨设备协作时使用下方带认证的 Cloudflare 模式。
 
 ## Cloudflare 协作
 
