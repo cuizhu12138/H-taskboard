@@ -78,12 +78,6 @@ function memoryConfigStore(overrides = {}) {
   };
 }
 
-function firstLanAddress() {
-  return Object.values(os.networkInterfaces())
-    .flat()
-    .find((entry) => entry?.family === "IPv4" && !entry.internal)?.address ?? null;
-}
-
 test("cloud config persists Basic Auth credentials and device mappings in a mode-0600 file", async () => {
   const { createCloudConfigStore } = await importCloudConfig();
   const configPath = await temporaryConfigPath("companion.json");
@@ -580,67 +574,6 @@ test("configured server proxies business APIs without touching local rows and ad
     assert.equal(upstreamCalls.length, 1);
     assert.equal(upstreamCalls[0].url, "https://tasks.example.test/api/tasks");
     assert.equal(app.database.listTasks({}).length, 0);
-  } finally {
-    await app.close();
-  }
-});
-
-test("cloud mode exposes machine capabilities only to loopback while local mode keeps LAN access", async (t) => {
-  const lanAddress = firstLanAddress();
-  if (!lanAddress) {
-    t.skip("No non-loopback IPv4 interface is available");
-    return;
-  }
-  const directory = await mkdtemp(path.join(os.tmpdir(), "taskboard-cloud-lan-"));
-  temporaryDirectories.push(directory);
-  const configPath = path.join(directory, "companion.json");
-  const { createCloudConfigStore } = await importCloudConfig();
-  const store = createCloudConfigStore({ configPath });
-  await store.configure({
-    remoteUrl: "https://tasks.example.test",
-    actorName: "Alice",
-    sharedKey: "two-person-shared-key",
-  });
-  let upstreamCalls = 0;
-  const app = createTaskboardServer({
-    dataDirectory: directory,
-    cloudConfigPath: configPath,
-    remoteFetch: async () => {
-      upstreamCalls += 1;
-      return jsonResponse({ projects: [] });
-    },
-  });
-  const address = await app.listen({ host: "0.0.0.0", port: 0 });
-  const lanBaseUrl = `http://${lanAddress}:${address.port}`;
-
-  try {
-    for (const pathname of [
-      "/api/meta",
-      "/api/device-workspaces",
-      "/api/workflow-capabilities",
-      "/api/projects/portfolio/development-contexts",
-    ]) {
-      const response = await fetch(`${lanBaseUrl}${pathname}`);
-      assert.equal(response.status, 403, pathname);
-      assert.equal((await response.json()).error.code, "LOCAL_ONLY", pathname);
-    }
-    const projectResponse = await fetch(`${lanBaseUrl}/api/projects`);
-    assert.equal(projectResponse.status, 403);
-    assert.equal((await projectResponse.json()).error.code, "LOCAL_ONLY");
-    const taskResponse = await fetch(`${lanBaseUrl}/api/tasks`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ projectId: "portfolio", title: "Must not proxy" }),
-    });
-    assert.equal(taskResponse.status, 403);
-    assert.equal((await taskResponse.json()).error.code, "LOCAL_ONLY");
-    assert.equal(upstreamCalls, 0);
-
-    await store.clearCloud();
-    const localResponse = await fetch(`${lanBaseUrl}/api/device-workspaces`);
-    assert.equal(localResponse.status, 200);
-    const localProjects = await fetch(`${lanBaseUrl}/api/projects`);
-    assert.equal(localProjects.status, 200);
   } finally {
     await app.close();
   }

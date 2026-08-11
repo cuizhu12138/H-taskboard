@@ -7,7 +7,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, test } from "node:test";
 
-import { createTaskboardServer } from "../server/index.mjs";
+import { createTaskboardServer, resolveHost } from "../server/index.mjs";
 
 const runningApps = [];
 
@@ -1069,24 +1069,37 @@ test("device workspaces come from this machine's Codex project roots", async () 
   });
 });
 
-test("accepts private LAN requests and rejects public Host and Origin headers", async () => {
-  const baseUrl = await startServer(undefined, { host: "0.0.0.0" });
+test("only accepts loopback binding, Host, and Origin values", async () => {
+  const baseUrl = await startServer();
+
+  assert.equal(resolveHost("127.0.0.1"), "127.0.0.1");
+  assert.throws(() => resolveHost("0.0.0.0"), /must be 127\.0\.0\.1/);
 
   const codexOriginResult = await request(baseUrl, "/health", {
     headers: { origin: "app://-" },
   });
   assert.equal(codexOriginResult.response.status, 200);
 
+  const loopbackHostResult = await requestWithHost(baseUrl, "127.0.0.1:47823");
+  assert.equal(loopbackHostResult.status, 200);
+
+  const localOriginResult = await request(baseUrl, "/health", {
+    headers: { origin: "http://localhost:47823" },
+  });
+  assert.equal(localOriginResult.response.status, 200);
+
+  const localHostnameResult = await requestWithHost(baseUrl, "localhost:47823");
+  assert.equal(localHostnameResult.status, 200);
+
   const lanHostResult = await requestWithHost(baseUrl, "192.168.1.24:47823");
-  assert.equal(lanHostResult.status, 200);
+  assert.equal(lanHostResult.status, 403);
+  assert.equal(lanHostResult.body.error.code, "INVALID_HOST");
 
   const lanOriginResult = await request(baseUrl, "/health", {
     headers: { origin: "http://192.168.1.24:47823" },
   });
-  assert.equal(lanOriginResult.response.status, 200);
-
-  const localHostnameResult = await requestWithHost(baseUrl, "taskboard.local:47823");
-  assert.equal(localHostnameResult.status, 200);
+  assert.equal(lanOriginResult.response.status, 403);
+  assert.equal(lanOriginResult.body.error.code, "INVALID_ORIGIN");
 
   const hostResult = await requestWithHost(baseUrl, "taskboard.example.com");
   assert.equal(hostResult.status, 403);
@@ -1097,6 +1110,20 @@ test("accepts private LAN requests and rejects public Host and Origin headers", 
   });
   assert.equal(originResult.response.status, 403);
   assert.equal(originResult.body.error.code, "INVALID_ORIGIN");
+});
+
+test("rejects a direct non-loopback listen request", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "codex-taskboard-bind-test-"));
+  const app = createTaskboardServer({ dataDirectory: directory });
+  try {
+    await assert.rejects(
+      app.listen({ host: "0.0.0.0", port: 0 }),
+      /must bind to 127\.0\.0\.1/,
+    );
+  } finally {
+    await app.close();
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test("project and task CRUD flow", async () => {
@@ -1960,13 +1987,9 @@ test("request boundaries reject unknown fields and invalid values", async () => 
   assert.equal(invalidWorktree.body.error.code, "INVALID_FIELD");
 });
 
-test("task changes from one LAN client are broadcast to another client", async () => {
-  const baseUrl = await startServer(undefined, { host: "0.0.0.0" });
-  const lanHeaders = {
-    host: "192.168.1.24:47823",
-    origin: "http://192.168.1.24:47823",
-  };
-  const eventResponse = await fetch(`${baseUrl}/api/events`, { headers: lanHeaders });
+test("task changes are broadcast to connected loopback clients", async () => {
+  const baseUrl = await startServer();
+  const eventResponse = await fetch(`${baseUrl}/api/events`);
   assert.equal(eventResponse.status, 200);
   const reader = eventResponse.body.getReader();
   const decoder = new TextDecoder();
@@ -1974,7 +1997,6 @@ test("task changes from one LAN client are broadcast to another client", async (
 
   const createResult = await request(baseUrl, "/api/tasks", {
     method: "POST",
-    headers: lanHeaders,
     body: { title: "Broadcast me" },
   });
   assert.equal(createResult.response.status, 201);
@@ -1991,9 +2013,7 @@ test("task changes from one LAN client are broadcast to another client", async (
   assert.equal(event.type, "task.created");
   assert.equal(event.task.id, createResult.body.task.id);
 
-  const listResult = await request(baseUrl, "/api/tasks?projectId=local", {
-    headers: lanHeaders,
-  });
+  const listResult = await request(baseUrl, "/api/tasks?projectId=local");
   assert.equal(listResult.response.status, 200);
   assert.equal(listResult.body.tasks.some((task) => task.id === createResult.body.task.id), true);
   await reader.cancel();

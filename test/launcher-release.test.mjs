@@ -18,6 +18,17 @@ test("the macOS launcher uses one instance, serialized lifecycle changes, and a 
   assert.doesNotMatch(launcherSource, /const LAUNCHER_PORT/);
 });
 
+test("the launcher preserves an existing global skill and has no online updater", () => {
+  assert.match(
+    launcherSource,
+    /if !global_skill\.exists\(\) \{\s*copy_directory\(&bundled_skill, &global_skill\)\?;/,
+  );
+  assert.doesNotMatch(launcherSource, /remove_dir_all\(&global_skill\)/);
+  assert.doesNotMatch(launcherSource, /tauri_plugin_updater|check-update|offer_update/);
+  assert.equal(tauriConfig.bundle.createUpdaterArtifacts, false);
+  assert.equal(tauriConfig.plugins?.updater, undefined);
+});
+
 test("release signing is tag-only and PR CI builds the real unsigned app bundle", () => {
   assert.doesNotMatch(releaseWorkflow, /workflow_dispatch/);
   assert.match(releaseWorkflow, /git merge-base --is-ancestor/);

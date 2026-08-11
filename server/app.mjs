@@ -139,19 +139,9 @@ function normalizeHostname(hostname) {
 
 function isTrustedNetworkHost(hostname) {
   const host = normalizeHostname(hostname);
-  if (host === "localhost" || host === "::1" || host.endsWith(".local")) return true;
+  if (host === "localhost" || host === "::1") return true;
   if (isIP(host) === 4) {
-    const octets = host.split(".").map(Number);
-    return octets[0] === 127
-      || octets[0] === 10
-      || (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31)
-      || (octets[0] === 192 && octets[1] === 168)
-      || (octets[0] === 169 && octets[1] === 254);
-  }
-  if (isIP(host) === 6) {
-    return host.startsWith("fc")
-      || host.startsWith("fd")
-      || /^fe[89ab]/.test(host);
+    return Number(host.split(".", 1)[0]) === 127;
   }
   return false;
 }
@@ -161,10 +151,10 @@ function assertTrustedNetworkRequest(request, allowOpaqueOrigin = false) {
   try {
     host = new URL(`http://${request.headers.host ?? ""}`).hostname;
   } catch {
-    throw new ApiError(403, "INVALID_HOST", "Request Host must be local or private");
+    throw new ApiError(403, "INVALID_HOST", "Request Host must be loopback");
   }
   if (!isTrustedNetworkHost(host)) {
-    throw new ApiError(403, "INVALID_HOST", "Request Host must be local or private");
+    throw new ApiError(403, "INVALID_HOST", "Request Host must be loopback");
   }
 
   const origin = request.headers.origin;
@@ -175,10 +165,10 @@ function assertTrustedNetworkRequest(request, allowOpaqueOrigin = false) {
   try {
     originHost = new URL(origin).hostname;
   } catch {
-    throw new ApiError(403, "INVALID_ORIGIN", "Request Origin must be local or private");
+    throw new ApiError(403, "INVALID_ORIGIN", "Request Origin must be loopback");
   }
   if (!isTrustedNetworkHost(originHost)) {
-    throw new ApiError(403, "INVALID_ORIGIN", "Request Origin must be local or private");
+    throw new ApiError(403, "INVALID_ORIGIN", "Request Origin must be loopback");
   }
 }
 
@@ -1331,10 +1321,10 @@ export function resolvePort(value = process.env.CODEX_TASKBOARD_PORT ?? "47823")
   return port;
 }
 
-export function resolveHost(value = process.env.CODEX_TASKBOARD_HOST ?? "0.0.0.0") {
+export function resolveHost(value = process.env.CODEX_TASKBOARD_HOST ?? "127.0.0.1") {
   const host = String(value).trim();
-  if (host !== "127.0.0.1" && host !== "0.0.0.0") {
-    throw new Error("CODEX_TASKBOARD_HOST must be 127.0.0.1 or 0.0.0.0");
+  if (host !== "127.0.0.1") {
+    throw new Error("CODEX_TASKBOARD_HOST must be 127.0.0.1");
   }
   return host;
 }
@@ -2560,8 +2550,8 @@ export function createTaskboardServer(options = {}) {
     server,
     options: resolved,
     async listen({ host = "127.0.0.1", port = resolvePort(), fd = null } = {}) {
-      if (host !== "127.0.0.1" && host !== "0.0.0.0") {
-        throw new Error("Taskboard server must bind to 127.0.0.1 or 0.0.0.0");
+      if (host !== "127.0.0.1") {
+        throw new Error("Taskboard server must bind to 127.0.0.1");
       }
       if (fd !== null && (!Number.isInteger(fd) || fd < 3 || fd > 255)) {
         throw new Error("Taskboard server listen fd must be an inherited file descriptor");

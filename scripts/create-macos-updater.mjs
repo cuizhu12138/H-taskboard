@@ -19,6 +19,10 @@ const packageJson = JSON.parse(await readFile(path.join(projectRoot, "package.js
 if (releaseTag !== `app-v${packageJson.version}`) {
   throw new Error("Release tag does not match package.json version");
 }
+const repository = process.env.GITHUB_REPOSITORY?.trim();
+if (!repository || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository)) {
+  throw new Error("GITHUB_REPOSITORY must identify the release repository");
+}
 
 function run(command, args, options = {}) {
   const result = spawnSync(command, args, { encoding: "utf8", ...options });
@@ -36,7 +40,7 @@ run("/usr/bin/tar", ["-czf", artifactPath, path.basename(appPath)], {
 run(path.join(projectRoot, "node_modules", ".bin", "tauri"), ["signer", "sign", artifactPath]);
 
 const signature = await readFile(`${artifactPath}.sig`, "utf8");
-const downloadUrl = `https://github.com/chuspeeism/dashi-taskboard/releases/download/${releaseTag}/${artifactName}`;
+const downloadUrl = `https://github.com/${repository}/releases/download/${releaseTag}/${artifactName}`;
 const platform = { signature, url: downloadUrl };
 const latest = {
   version: packageJson.version,

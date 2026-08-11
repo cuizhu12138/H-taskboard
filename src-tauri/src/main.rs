@@ -21,7 +21,6 @@ use tauri::{
     ActivationPolicy, AppHandle, Emitter, Manager,
 };
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-use tauri_plugin_updater::{Update, UpdaterExt};
 use uuid::Uuid;
 
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -51,8 +50,6 @@ struct LauncherState {
     child: Mutex<Option<u32>>,
     snapshot: Mutex<LauncherSnapshot>,
     intentional_stop: AtomicBool,
-    update_flow_in_progress: AtomicBool,
-    update_in_progress: AtomicBool,
     generation: AtomicU64,
     lifecycle: Mutex<()>,
     taskboard_listener: Mutex<Option<TcpListener>>,
@@ -74,15 +71,13 @@ impl LauncherState {
             snapshot: Mutex::new(LauncherSnapshot {
                 phase: "starting".into(),
                 message: "正在启动任务面板…".into(),
-                update_message: "启动后将自动检查更新。".into(),
+                update_message: "在线更新已禁用。".into(),
                 update_available: false,
                 version,
                 app_path: None,
                 child_pid: None,
             }),
             intentional_stop: AtomicBool::new(false),
-            update_flow_in_progress: AtomicBool::new(false),
-            update_in_progress: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             lifecycle: Mutex::new(()),
             taskboard_listener: Mutex::new(None),
@@ -456,7 +451,6 @@ fn start_launcher_locked(
             let _lifecycle = event_state.lifecycle.lock().unwrap();
             if event_state.generation.load(Ordering::SeqCst) != generation
                 || event_state.intentional_stop.load(Ordering::SeqCst)
-                || event_state.update_in_progress.load(Ordering::SeqCst)
             {
                 return;
             }
@@ -480,9 +474,7 @@ fn start_launcher_locked(
 
 fn start_launcher(app: &AppHandle, state: &Arc<LauncherState>) -> Result<LauncherSnapshot, String> {
     let _lifecycle = state.lifecycle.lock().unwrap();
-    if state.intentional_stop.load(Ordering::SeqCst)
-        || state.update_in_progress.load(Ordering::SeqCst)
-    {
+    if state.intentional_stop.load(Ordering::SeqCst) {
         return Ok(state.snapshot.lock().unwrap().clone());
     }
     start_launcher_locked(app, state)
@@ -496,10 +488,6 @@ fn restart_launcher(
     if state.intentional_stop.load(Ordering::SeqCst) {
         return Ok(state.snapshot.lock().unwrap().clone());
     }
-    if state.update_in_progress.load(Ordering::SeqCst) {
-        append_log(state, "Launcher reopen ignored during update installation");
-        return Ok(state.snapshot.lock().unwrap().clone());
-    }
     stop_managed_child_locked(app, state);
     let result = start_launcher_locked(app, state);
     if result.is_err() {
@@ -508,230 +496,10 @@ fn restart_launcher(
     result
 }
 
-async fn check_for_startup_update(
-    app: &AppHandle,
-    state: &Arc<LauncherState>,
-) -> Result<Option<Update>, String> {
-    update_snapshot(app, state, |snapshot| {
-        snapshot.update_message = "正在检查更新…".into();
-        snapshot.update_available = false;
-    });
-    let update = app
-        .updater()
-        .map_err(|error| error.to_string())?
-        .check()
-        .await
-        .map_err(|error| error.to_string())?;
-    match &update {
-        Some(update) => {
-            append_log(state, &format!("Update {} is available", update.version));
-            update_snapshot(app, state, |snapshot| {
-                snapshot.update_message =
-                    format!("发现新版本 {}，可以下载并安装。", update.version);
-                snapshot.update_available = true;
-            });
-        }
-        None => {
-            append_log(state, "No update is available");
-            update_snapshot(app, state, |snapshot| {
-                snapshot.update_message = "当前已是最新版本。".into();
-                snapshot.update_available = false;
-            });
-        }
-    }
-    Ok(update)
-}
-
-async fn install_update(
-    app: &AppHandle,
-    state: &Arc<LauncherState>,
-    update: Update,
-) -> Result<(), String> {
-    let update_version = update.version.clone();
-    update_snapshot(app, state, |snapshot| {
-        snapshot.update_message = format!("正在下载版本 {update_version}…");
-        snapshot.update_available = false;
-    });
-    let progress_app = app.clone();
-    let progress_state = Arc::clone(state);
-    let progress_version = update_version.clone();
-    let finish_app = app.clone();
-    let finish_state = Arc::clone(state);
-    let mut downloaded = 0_u64;
-    let bytes = match update
-        .download(
-            move |chunk_length, content_length| {
-                downloaded = downloaded.saturating_add(chunk_length as u64);
-                update_snapshot(&progress_app, &progress_state, |snapshot| {
-                    snapshot.update_message = match content_length.filter(|total| *total > 0) {
-                        Some(total) => format!(
-                            "正在下载版本 {progress_version}：{}%",
-                            downloaded
-                                .saturating_mul(100)
-                                .saturating_div(total)
-                                .min(100)
-                        ),
-                        None => format!("正在下载版本 {progress_version}…"),
-                    };
-                });
-            },
-            move || {
-                update_snapshot(&finish_app, &finish_state, |snapshot| {
-                    snapshot.update_message = "下载完成，正在验证更新签名…".into();
-                });
-            },
-        )
-        .await
-    {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            append_log(state, &format!("Update download failed: {error}"));
-            update_snapshot(app, state, |snapshot| {
-                snapshot.update_message = format!("更新下载或签名验证失败：{error}");
-                snapshot.update_available = true;
-            });
-            return Err(error.to_string());
-        }
-    };
-
-    update_snapshot(app, state, |snapshot| {
-        snapshot.update_message = "更新签名验证通过，正在安装…".into();
-    });
-    {
-        let _lifecycle = state.lifecycle.lock().unwrap();
-        if state.intentional_stop.load(Ordering::SeqCst) {
-            return Err("App exit is in progress".into());
-        }
-        state.update_in_progress.store(true, Ordering::SeqCst);
-        stop_managed_child_locked(app, state);
-    }
-    if let Err(error) = update.install(&bytes) {
-        append_log(state, &format!("Update installation failed: {error}"));
-        let restart_error = {
-            let _lifecycle = state.lifecycle.lock().unwrap();
-            let restart_error = start_launcher_locked(app, state).err();
-            state.intentional_stop.store(false, Ordering::SeqCst);
-            state.update_in_progress.store(false, Ordering::SeqCst);
-            restart_error
-        };
-        if let Some(restart_error) = &restart_error {
-            append_log(
-                state,
-                &format!("Taskboard restart after update failure failed: {restart_error}"),
-            );
-        } else {
-            append_log(
-                state,
-                "Taskboard restarted after update installation failure",
-            );
-        }
-        update_snapshot(app, state, |snapshot| {
-            snapshot.update_message = format!("更新安装失败：{error}");
-            snapshot.update_available = true;
-            if let Some(restart_error) = &restart_error {
-                snapshot.phase = "error".into();
-                snapshot.message = format!("任务面板恢复失败：{restart_error}");
-            }
-        });
-        return Err(error.to_string());
-    }
-
-    append_log(
-        state,
-        &format!("Installed update {update_version}; restarting"),
-    );
-    update_snapshot(app, state, |snapshot| {
-        snapshot.update_message = format!("版本 {update_version} 已安装，正在重启…");
-    });
-    app.restart()
-}
-
-fn finish_update_flow(state: &LauncherState, check_update: &MenuItem<tauri::Wry>) {
-    state.update_flow_in_progress.store(false, Ordering::SeqCst);
-    check_update.set_enabled(true).unwrap();
-}
-
-async fn offer_update(
-    app: &AppHandle,
-    state: &Arc<LauncherState>,
-    check_update: &MenuItem<tauri::Wry>,
-    show_current_version: bool,
-) {
-    if state
-        .update_flow_in_progress
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return;
-    }
-    let update = match check_for_startup_update(app, state).await {
-        Ok(update) => update,
-        Err(error) => {
-            append_log(state, &format!("Update check failed: {error}"));
-            if show_current_version {
-                show_error_dialog(
-                    app,
-                    "Codex Taskboard 更新检查失败",
-                    &format!("无法检查更新。请稍后重试。\n\n{error}"),
-                );
-            }
-            finish_update_flow(state, check_update);
-            return;
-        }
-    };
-    let Some(update) = update else {
-        if show_current_version {
-            app.dialog()
-                .message("当前已是最新版本。")
-                .title("Codex Taskboard 更新")
-                .buttons(MessageDialogButtons::Ok)
-                .blocking_show();
-        }
-        finish_update_flow(state, check_update);
-        return;
-    };
-
-    let version = update.version.clone();
-    append_log(state, &format!("Showing update prompt for {version}"));
-    let install_now = app
-        .dialog()
-        .message(format!(
-            "发现 Codex Taskboard {version}。是否现在下载、安装并重启？"
-        ))
-        .title("Codex Taskboard 更新")
-        .buttons(MessageDialogButtons::OkCancelCustom(
-            "立即更新".into(),
-            "稍后".into(),
-        ))
-        .blocking_show();
-    if !install_now {
-        append_log(state, &format!("Update {version} deferred by user"));
-        finish_update_flow(state, check_update);
-        return;
-    }
-    append_log(state, &format!("Update {version} accepted by user"));
-    if let Err(error) = install_update(app, state, update).await {
-        append_log(state, &format!("Update installation failed: {error}"));
-        let service_recovered = state.snapshot.lock().unwrap().child_pid.is_some();
-        let service_message = if service_recovered {
-            "任务面板服务已恢复。"
-        } else {
-            "任务面板服务未能恢复，请重新打开 App。"
-        };
-        show_error_dialog(
-            app,
-            "Codex Taskboard 更新失败",
-            &format!("更新未完成。{service_message}\n\n请稍后重试。详情见启动日志。\n\n{error}"),
-        );
-        finish_update_flow(state, check_update);
-    }
-}
-
 fn main() {
     let app = tauri::Builder::default()
         .enable_macos_default_menu(false)
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             app.set_activation_policy(ActivationPolicy::Accessory);
             let home_directory = app.path().home_dir()?;
@@ -740,10 +508,9 @@ fn main() {
                 .resource_dir()?
                 .join("app/skills/manage-taskboard");
             let global_skill = home_directory.join(".agents/skills/manage-taskboard");
-            if global_skill.exists() {
-                fs::remove_dir_all(&global_skill)?;
+            if !global_skill.exists() {
+                copy_directory(&bundled_skill, &global_skill)?;
             }
-            copy_directory(&bundled_skill, &global_skill)?;
             let data_directory = home_directory.join("Library/Application Support/Codex Taskboard");
             let log_directory = home_directory.join("Library/Logs/Codex Taskboard");
             fs::create_dir_all(&data_directory)?;
@@ -762,31 +529,16 @@ fn main() {
             ));
             app.manage(state.clone());
 
-            let check_update =
-                MenuItem::with_id(app, "check-update", "检查更新", false, None::<&str>)?;
             let restart_codex =
                 MenuItem::with_id(app, "restart-codex", "重新启动 Codex", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-            let tray_menu = Menu::with_items(app, &[&check_update, &restart_codex, &quit])?;
-            let check_update_menu = check_update.clone();
+            let tray_menu = Menu::with_items(app, &[&restart_codex, &quit])?;
             TrayIconBuilder::new()
                 .icon(tauri::include_image!("icons/tray-codex.png"))
                 .icon_as_template(true)
                 .tooltip("Codex Taskboard")
                 .menu(&tray_menu)
                 .on_menu_event(move |app, event| match event.id().as_ref() {
-                    "check-update" => {
-                        let Some(state) = app.try_state::<Arc<LauncherState>>() else {
-                            return;
-                        };
-                        check_update_menu.set_enabled(false).unwrap();
-                        let state = Arc::clone(state.inner());
-                        let app = app.clone();
-                        let check_update = check_update_menu.clone();
-                        tauri::async_runtime::spawn(async move {
-                            offer_update(&app, &state, &check_update, true).await;
-                        });
-                    }
                     "restart-codex" => {
                         let Some(state) = app.try_state::<Arc<LauncherState>>() else {
                             return;
@@ -812,9 +564,6 @@ fn main() {
                             return;
                         };
                         let lifecycle = state.lifecycle.lock().unwrap();
-                        if state.update_in_progress.load(Ordering::SeqCst) {
-                            return;
-                        }
                         stop_managed_child_locked(app, &state);
                         drop(lifecycle);
                         app.exit(0);
@@ -824,7 +573,6 @@ fn main() {
                 .build(app)?;
 
             let app_handle = app.handle().clone();
-            let startup_check_update = check_update.clone();
             tauri::async_runtime::spawn(async move {
                 if let Err(error) = start_launcher(&app_handle, &state) {
                     append_log(&state, &format!("Launcher startup failed: {error}"));
@@ -840,7 +588,6 @@ fn main() {
                         ),
                     );
                 }
-                offer_update(&app_handle, &state, &startup_check_update, false).await;
             });
             Ok(())
         })
@@ -862,15 +609,9 @@ fn main() {
                 );
             }
         }
-        tauri::RunEvent::ExitRequested { code, api, .. } => {
+        tauri::RunEvent::ExitRequested { .. } => {
             if let Some(state) = app_handle.try_state::<Arc<LauncherState>>() {
                 let _lifecycle = state.lifecycle.lock().unwrap();
-                if code != Some(tauri::RESTART_EXIT_CODE)
-                    && state.update_in_progress.load(Ordering::SeqCst)
-                {
-                    api.prevent_exit();
-                    return;
-                }
                 stop_managed_child_locked(app_handle, &state);
             }
         }
